@@ -414,7 +414,13 @@ check_access() {
     *) die "GitHub antwortet mit Fehler $code." "Bitte später erneut versuchen." ;;
     esac
     if [ -s "$WORK/auth" ]; then
-      warn "Mit diesem Token ist $REPO ($REF) nicht lesbar."
+      if [ "$code" = 401 ]; then
+        warn "GitHub kennt dieses Token nicht (falsch kopiert, abgelaufen oder widerrufen)."
+      else
+        warn "Das Token ist gültig, hat aber keinen Zugriff auf $REPO ($REF)."
+        printf '     Auf github.com/settings/personal-access-tokens beim Token einstellen:\n'
+        printf '     Repository access: %s, Permissions: Contents (Read-only)\n' "$REPO"
+      fi
       rm -f "$WORK/auth"
     fi
     if ((HAVE_TTY == 0 || ASSUME_YES == 1 || tries == 3)); then
