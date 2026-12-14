@@ -16,7 +16,7 @@ umask 022
 
 RELEASES="https://github.com/CelduinX/syncdeploy-installer/releases"
 COMPONENTS="api netboot seeder bootenv agent-win"
-VERSION="${SD_VERSION:-}" # leer: neueste
+RELEASE="${SD_VERSION:-}" # leer: neueste; nicht VERSION nennen, das setzt /etc/os-release
 DIR="/opt/syncdeploy"
 IMPORT_DIR="/srv/syncdeploy-import"
 LOG="/var/log/syncdeploy-install.log"
@@ -399,13 +399,13 @@ find_release() {
   local url
   if [ -n "$SOURCE" ]; then
     SOURCE=$(cd "$SOURCE" 2>/dev/null && pwd) || die "Der Ordner mit den Release-Dateien wurde nicht gefunden."
-    VERSION=$(tar -xzOf "$SOURCE/syncdeploy.tar.gz" ./VERSION 2>/dev/null) || die "In $SOURCE fehlt ein gültiges syncdeploy.tar.gz."
-  elif [ -z "$VERSION" ]; then
+    RELEASE=$(tar -xzOf "$SOURCE/syncdeploy.tar.gz" ./VERSION 2>/dev/null) || die "In $SOURCE fehlt ein gültiges syncdeploy.tar.gz."
+  elif [ -z "$RELEASE" ]; then
     url=$(curl -fsSI --retry 3 --connect-timeout 15 -o /dev/null -w '%{redirect_url}' "$RELEASES/latest" 2>>"$LOG") ||
       die "GitHub ist nicht erreichbar." "Bitte Internetzugang, DNS und Firewall des Servers prüfen."
-    case "$url" in */releases/tag/*) VERSION=${url##*/} ;; *) die "Es wurde kein veröffentlichtes Release gefunden." ;; esac
+    case "$url" in */releases/tag/*) RELEASE=${url##*/} ;; *) die "Es wurde kein veröffentlichtes Release gefunden." ;; esac
   fi
-  [[ "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]] || die "Ungültige Versionsangabe: $VERSION"
+  [[ "$RELEASE" =~ ^[A-Za-z0-9._-]+$ ]] || die "Ungültige Versionsangabe: $RELEASE"
 }
 
 # ---------- Installationsschritte ----------
@@ -450,7 +450,7 @@ do_docker() {
 
 # fetch DATEI: aus dem Release laden (oder aus --source), Prüfsumme kontrollieren
 fetch() {
-  local url="$RELEASES/download/$VERSION/$1"
+  local url="$RELEASES/download/$RELEASE/$1"
   if [ -n "$SOURCE" ]; then
     ln -sf "$SOURCE/$1" "$WORK/$1"
   else
@@ -466,12 +466,12 @@ fetch() {
 }
 images_present() {
   local c
-  for c in $COMPONENTS; do docker image inspect "syncdeploy/$c:$VERSION" >/dev/null 2>&1 || return 1; done
+  for c in $COMPONENTS; do docker image inspect "syncdeploy/$c:$RELEASE" >/dev/null 2>&1 || return 1; done
 }
 do_download() {
   fetch SHA256SUMS
   fetch syncdeploy.tar.gz
-  if images_present; then echo "Images $VERSION sind schon vorhanden"; return 0; fi
+  if images_present; then echo "Images $RELEASE sind schon vorhanden"; return 0; fi
   fetch syncdeploy-images.tar.gz
 }
 do_load_images() {
@@ -483,7 +483,7 @@ do_load_images() {
 # Nach erfolgreicher Prüfung: Images früherer Versionen entfernen (nur syncdeploy/*)
 do_tidy() {
   docker image ls --format '{{.Repository}}:{{.Tag}}' | { grep '^syncdeploy/' || true; } | while read -r i; do
-    if [ "${i##*:}" != "$VERSION" ]; then docker image rm "$i" || true; fi
+    if [ "${i##*:}" != "$RELEASE" ]; then docker image rm "$i" || true; fi
   done
 }
 
@@ -492,7 +492,7 @@ do_program() {
   rm -rf "$new"
   mkdir -p "$new"
   tar -xzf "$WORK/syncdeploy.tar.gz" -C "$new" --no-same-owner
-  [ "$(cat "$new/VERSION")" = "$VERSION" ] || { echo "Version im Paket passt nicht zu $VERSION"; return 1; }
+  [ "$(cat "$new/VERSION")" = "$RELEASE" ] || { echo "Version im Paket passt nicht zu $RELEASE"; return 1; }
 
   if [ -d "$DIR" ]; then
     if [ -f "$DIR/.env" ]; then cp -p "$DIR/.env" "$new/.env"; fi
@@ -676,7 +676,7 @@ main() {
     --interface | --port | --mode | --version | --source | --dhcp-range | --dhcp-router | --dhcp-dns)
       (($# > 1)) || { echo "Zu $1 fehlt der Wert." >&2; exit 2; }
       case "$1" in
-      --interface) IFACE=$2 ;; --port) HTTP_PORT=$2 ;; --mode) NETBOOT_MODE=$2 ;; --version) VERSION=$2 ;; --source) SOURCE=$2 ;;
+      --interface) IFACE=$2 ;; --port) HTTP_PORT=$2 ;; --mode) NETBOOT_MODE=$2 ;; --version) RELEASE=$2 ;; --source) SOURCE=$2 ;;
       --dhcp-range) DHCP_RANGE=$2 ;; --dhcp-router) DHCP_ROUTER=$2 ;; --dhcp-dns) DHCP_DNS=$2 ;;
       esac
       shift 2
@@ -723,7 +723,7 @@ main() {
   fact "DHCP" "$(dhcp_text)"
   if ((UPDATE == 1)); then fact "Vorgang" "Aktualisierung von $DIR"; else fact "Ziel" "$DIR"; fi
   find_release
-  fact "Version" "$VERSION"
+  fact "Version" "$RELEASE"
 
   headline "Vorbereitung"
   step "Systempakete installieren" do_packages
