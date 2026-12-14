@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SyncDeploy-Installer: richtet auf einem Ubuntu-Server Docker und den kompletten SyncDeploy-Stack ein.
+# Die Docker-Images kommen fertig gebaut aus den Releases des öffentlichen Installer-Repositorys.
 #
 #   curl -fsSL <Adresse dieses Skripts> | sudo bash
 #   curl -fsSL <Adresse dieses Skripts> | sudo bash -s -- --help
@@ -13,8 +14,9 @@ set -euo pipefail
 export LC_ALL=C.UTF-8
 umask 022
 
-REPO="${SD_REPO:-CelduinX/syncdeploy}"
-REF="${SD_REF:-main}"
+RELEASES="https://github.com/CelduinX/syncdeploy-installer/releases"
+COMPONENTS="api netboot seeder bootenv agent-win"
+VERSION="${SD_VERSION:-}" # leer: neueste
 DIR="/opt/syncdeploy"
 IMPORT_DIR="/srv/syncdeploy-import"
 LOG="/var/log/syncdeploy-install.log"
@@ -22,8 +24,6 @@ HTTP_PORT="${SD_HTTP_PORT:-80}"
 NETBOOT_MODE="${SD_NETBOOT_MODE:-}" # leer: Rückfrage, ohne Rückfrage proxy
 IFACE="${SD_INTERFACE:-}"
 SOURCE="${SD_SOURCE:-}"
-TOKEN="${SD_GITHUB_TOKEN:-}"
-unset SD_GITHUB_TOKEN
 ASSUME_YES=0
 MIN_DISK_GIB=20
 SEED_PORT=6881
@@ -51,12 +51,10 @@ Aufruf:  sudo bash install.sh [Optionen]
   --dhcp-range A-B   Adressbereich für --mode dhcp, z. B. 192.168.1.100-192.168.1.200
   --dhcp-router IP   Gateway für die Rechner (Standard: Gateway dieses Servers)
   --dhcp-dns LISTE   DNS-Server, durch Komma getrennt (Standard: DNS-Server dieses Servers)
-  --ref NAME         Branch, Tag oder Commit (Standard: main)
-  --source DATEI     Quellpaket (.tar.gz) von der Platte statt von GitHub
+  --version NAME     bestimmtes Release statt des neuesten
+  --source ORDNER    Release-Dateien aus einem Ordner statt von GitHub (Server ohne Zugang zu GitHub)
   --yes              keine Rückfragen
   --help             diese Hilfe
-
-Der Lesezugriff auf das private Repository kommt aus SD_GITHUB_TOKEN oder wird verdeckt abgefragt.
 EOF
 }
 
@@ -110,6 +108,14 @@ cleanup() {
 }
 interrupted() { printf '\n'; die "Abgebrochen." "Der Installer lässt sich jederzeit erneut starten."; }
 
+download_progress() {
+  local file have total
+  [ -s "$WORK/current" ] && [ -s "$WORK/total" ] || return 0
+  read -r file <"$WORK/current" || return 0
+  read -r total <"$WORK/total" || return 0
+  have=$(stat -c %s "$file" 2>/dev/null || echo 0)
+  if ((total > 1048576)); then printf ' · %d %% von %d MB' $((have * 100 / total)) $((total / 1048576)); fi
+}
 # step TITEL FUNKTION [ARGUMENTE]: Funktion im Hintergrund, Ausgabe ins Protokoll, Anzeige mit Laufzeit.
 # Nie innerhalb von if/&&/|| aufrufen, sonst wirkt "set -e" in der Funktion nicht.
 step() {
@@ -127,9 +133,7 @@ step() {
     COLS=$(tput cols 2>/dev/null || echo 80)
     printf '\e[?25l'
     while kill -0 "$JOB_PID" 2>/dev/null; do
-      # Fortschritt aus der BuildKit-Ausgabe, z. B. "#12 [build 5/8] RUN …"
-      detail=$(tail -n +"$from" "$LOG" | tail -n 400 | grep -aoE '^#[0-9]+ \[[^]]*[0-9]+/[0-9]+\]' | tail -n 1 | grep -oE '[0-9]+/[0-9]+' || true)
-      detail="$(fmt_time $((SECONDS - start)))${detail:+ · Schritt $detail}"
+      detail="$(fmt_time $((SECONDS - start)))$(download_progress)"
       if ((COLS < 76)); then detail=""; fi
       printf '\r\e[K  %s %s%s  %s%s%s%s' "$ACC" "${SPIN[i++ % ${#SPIN[@]}]}" "$R" "$(pad "$title" 42)" "$D" "$detail" "$R"
       sleep 0.15
@@ -389,54 +393,19 @@ check_ports() {
   if port_busy tcp "$SEED_PORT"; then die "Port $SEED_PORT/tcp ist belegt, er wird für die Image-Verteilung gebraucht."; fi
 }
 
-# ---------- Zugriff auf das Repository ----------
-gh_status() {
-  local args=(-sS -o /dev/null -w '%{http_code}' --connect-timeout 15 --max-time 60 -H 'Accept: application/vnd.github+json')
-  # Token nur über eine Datei (Rechte 600) an curl geben, sonst stünde es in der Prozessliste
-  if [ -s "$WORK/auth" ]; then args+=(-H "@$WORK/auth"); fi
-  curl "${args[@]}" "https://api.github.com/repos/$REPO/commits/$REF" 2>>"$LOG" || true
-}
-set_token() { (umask 077; printf 'Authorization: Bearer %s\n' "$1" >"$WORK/auth"); }
-
-check_access() {
-  local code tries=0
+# ---------- Release ----------
+# Bestimmt vorab die Version, damit alle Dateien sicher aus demselben Release stammen
+find_release() {
+  local url
   if [ -n "$SOURCE" ]; then
-    [ -r "$SOURCE" ] || die "Quellpaket nicht gefunden: $SOURCE"
-    return 0
+    SOURCE=$(cd "$SOURCE" 2>/dev/null && pwd) || die "Der Ordner mit den Release-Dateien wurde nicht gefunden."
+    VERSION=$(tar -xzOf "$SOURCE/syncdeploy.tar.gz" ./VERSION 2>/dev/null) || die "In $SOURCE fehlt ein gültiges syncdeploy.tar.gz."
+  elif [ -z "$VERSION" ]; then
+    url=$(curl -fsSI --retry 3 --connect-timeout 15 -o /dev/null -w '%{redirect_url}' "$RELEASES/latest" 2>>"$LOG") ||
+      die "GitHub ist nicht erreichbar." "Bitte Internetzugang, DNS und Firewall des Servers prüfen."
+    case "$url" in */releases/tag/*) VERSION=${url##*/} ;; *) die "Es wurde kein veröffentlichtes Release gefunden." ;; esac
   fi
-  if [ -n "$TOKEN" ]; then set_token "$TOKEN"; fi
-  while :; do
-    code=$(gh_status)
-    case "$code" in
-    200) return 0 ;;
-    000) die "GitHub ist nicht erreichbar." "Bitte Internetzugang, DNS und Firewall des Servers prüfen." ;;
-    401 | 403 | 404 | 422) ;;
-    *) die "GitHub antwortet mit Fehler $code." "Bitte später erneut versuchen." ;;
-    esac
-    if [ -s "$WORK/auth" ]; then
-      if [ "$code" = 401 ]; then
-        warn "GitHub kennt dieses Token nicht (falsch kopiert, abgelaufen oder widerrufen)."
-      else
-        warn "Das Token ist gültig, hat aber keinen Zugriff auf $REPO ($REF)."
-        printf '     Auf github.com/settings/personal-access-tokens beim Token einstellen:\n'
-        printf '     Repository access: %s, Permissions: Contents (Read-only)\n' "$REPO"
-      fi
-      rm -f "$WORK/auth"
-    fi
-    if ((HAVE_TTY == 0 || ASSUME_YES == 1 || tries == 3)); then
-      die "Kein Zugriff auf $REPO ($REF)." "Nötig ist ein GitHub-Token mit Leserecht auf den Inhalt (Contents: Read-only)."
-    fi
-    if ((tries == 0)); then
-      headline "Zugriff auf SyncDeploy"
-      printf '     GitHub-Token mit Leserecht eingeben. Es wird nicht gespeichert.\n'
-    fi
-    tries=$((tries + 1)) TOKEN=""
-    printf '     Token: '
-    read -rs TOKEN </dev/tty || true
-    printf '\n'
-    if [[ "$TOKEN" =~ ^[A-Za-z0-9_]+$ ]]; then set_token "$TOKEN"; else warn "Das ist kein gültiges Token."; fi
-    TOKEN=""
-  done
+  [[ "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]] || die "Ungültige Versionsangabe: $VERSION"
 }
 
 # ---------- Installationsschritte ----------
@@ -479,23 +448,51 @@ do_docker() {
   return 1
 }
 
-do_source() {
-  local args=(-fSL --retry 3 --connect-timeout 15 -o "$WORK/src.tar.gz") new="$DIR.new" rev strip=1
+# fetch DATEI: aus dem Release laden (oder aus --source), Prüfsumme kontrollieren
+fetch() {
+  local url="$RELEASES/download/$VERSION/$1"
   if [ -n "$SOURCE" ]; then
-    cp "$SOURCE" "$WORK/src.tar.gz"
-    rev="lokales Paket"
-    if tar -tzf "$WORK/src.tar.gz" | grep -x 'docker-compose.yml' >/dev/null; then strip=0; fi
+    ln -sf "$SOURCE/$1" "$WORK/$1"
   else
-    if [ -s "$WORK/auth" ]; then args+=(-H "@$WORK/auth"); fi
-    curl "${args[@]}" "https://api.github.com/repos/$REPO/tarball/$REF"
-    # Oberster Ordner heißt <Besitzer>-<Repo>-<Commit>
-    rev=$(tar -tzf "$WORK/src.tar.gz" | awk -F/ 'NR == 1 {n = split($1, p, "-"); print substr(p[n], 1, 7)}')
+    curl -fsSLI --retry 3 --connect-timeout 15 "$url" | tr -d '\r' | awk 'tolower($1) == "content-length:" {n = $2} END {print n + 0}' >"$WORK/total"
+    echo "$WORK/$1" >"$WORK/current"
+    curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 -o "$WORK/$1" "$url"
+    rm -f "$WORK/current"
   fi
+  if [ "$1" != SHA256SUMS ]; then
+    grep -E "^[0-9a-f]{64} +$1\$" "$WORK/SHA256SUMS" >"$WORK/sum"
+    (cd "$WORK" && sha256sum -c sum)
+  fi
+}
+images_present() {
+  local c
+  for c in $COMPONENTS; do docker image inspect "syncdeploy/$c:$VERSION" >/dev/null 2>&1 || return 1; done
+}
+do_download() {
+  fetch SHA256SUMS
+  fetch syncdeploy.tar.gz
+  if images_present; then echo "Images $VERSION sind schon vorhanden"; return 0; fi
+  fetch syncdeploy-images.tar.gz
+}
+do_load_images() {
+  if images_present; then return 0; fi
+  docker load -i "$WORK/syncdeploy-images.tar.gz"
+  rm -f "$WORK/syncdeploy-images.tar.gz"
+  images_present
+}
+# Nach erfolgreicher Prüfung: Images früherer Versionen entfernen (nur syncdeploy/*)
+do_tidy() {
+  docker image ls --format '{{.Repository}}:{{.Tag}}' | { grep '^syncdeploy/' || true; } | while read -r i; do
+    if [ "${i##*:}" != "$VERSION" ]; then docker image rm "$i" || true; fi
+  done
+}
+
+do_program() {
+  local new="$DIR.new"
   rm -rf "$new"
   mkdir -p "$new"
-  tar -xzf "$WORK/src.tar.gz" -C "$new" --strip-components="$strip" --no-same-owner
-  [ -f "$new/docker-compose.yml" ] || { echo "Das Paket enthält keine docker-compose.yml"; return 1; }
-  echo "$rev" >"$new/.installed-revision"
+  tar -xzf "$WORK/syncdeploy.tar.gz" -C "$new" --no-same-owner
+  [ "$(cat "$new/VERSION")" = "$VERSION" ] || { echo "Version im Paket passt nicht zu $VERSION"; return 1; }
 
   if [ -d "$DIR" ]; then
     if [ -f "$DIR/.env" ]; then cp -p "$DIR/.env" "$new/.env"; fi
@@ -506,7 +503,7 @@ do_source() {
   fi
   mv "$new" "$DIR"
   rm -rf "$DIR.old"
-  if [ -f "$DIR/tools/sd-exec" ]; then install -m 0755 "$DIR/tools/sd-exec" /usr/local/bin/sd-exec; fi
+  install -m 0755 "$DIR/sd-exec" /usr/local/bin/sd-exec
 }
 
 # 16 Zeichen in Vierergruppen ohne verwechselbare Zeichen (gut abtippbar, etwa 91 Bit)
@@ -544,8 +541,7 @@ do_config() {
     umask 077
     cat >"$DIR/.env.tmp" <<EOF
 # Erzeugt vom SyncDeploy-Installer am $(date '+%F %T'). Bedeutung der Werte: .env.example
-# SD_PUBLIC_URL wird in iPXE eingebaut. Nach einer Änderung:
-#   cd $DIR && docker compose up -d --build
+# Nach einer Änderung:  cd $DIR && docker compose up -d
 SD_PUBLIC_URL=$url
 SD_HTTP_PORT=$HTTP_PORT
 
@@ -588,16 +584,6 @@ do_firewall() {
 }
 
 compose() { docker compose --project-directory "$DIR" -f "$DIR/docker-compose.yml" "$@"; }
-do_build() {
-  local try
-  for try in 1 2 3; do
-    if compose --progress plain build "$1"; then return 0; fi
-    # Meist kurze Aussetzer der Paketquellen; fertige Schritte liegen im Build-Cache
-    echo "Bauversuch $try fehlgeschlagen"
-    sleep 5
-  done
-  return 1
-}
 do_start() { compose --progress plain up -d --remove-orphans; }
 
 do_verify() {
@@ -665,7 +651,7 @@ summary() {
   fact "Gespeichert" "$DIR/.env (nur für root lesbar)"
   fact "ISO-Ablage" "$(env_get SD_IMPORT_DIR)"
   fact "DHCP" "$(dhcp_text)"
-  fact "Version" "$(cat "$DIR/.installed-revision")"
+  fact "Version" "$(cat "$DIR/VERSION")"
   fact "Protokoll" "$LOG"
   if [ "$(env_get SD_NETBOOT_MODE)" = tftp ]; then
     NOTES+=("Am DHCP-Server setzen: Option 66 = $IP, Option 67 = snponly.efi")
@@ -687,10 +673,10 @@ summary() {
 main() {
   while (($# > 0)); do
     case "$1" in
-    --interface | --port | --mode | --ref | --source | --dhcp-range | --dhcp-router | --dhcp-dns)
+    --interface | --port | --mode | --version | --source | --dhcp-range | --dhcp-router | --dhcp-dns)
       (($# > 1)) || { echo "Zu $1 fehlt der Wert." >&2; exit 2; }
       case "$1" in
-      --interface) IFACE=$2 ;; --port) HTTP_PORT=$2 ;; --mode) NETBOOT_MODE=$2 ;; --ref) REF=$2 ;; --source) SOURCE=$2 ;;
+      --interface) IFACE=$2 ;; --port) HTTP_PORT=$2 ;; --mode) NETBOOT_MODE=$2 ;; --version) VERSION=$2 ;; --source) SOURCE=$2 ;;
       --dhcp-range) DHCP_RANGE=$2 ;; --dhcp-router) DHCP_ROUTER=$2 ;; --dhcp-dns) DHCP_DNS=$2 ;;
       esac
       shift 2
@@ -736,25 +722,24 @@ main() {
   fact "Netzwerk" "$IFACE · $IP"
   fact "DHCP" "$(dhcp_text)"
   if ((UPDATE == 1)); then fact "Vorgang" "Aktualisierung von $DIR"; else fact "Ziel" "$DIR"; fi
-  check_access
+  find_release
+  fact "Version" "$VERSION"
 
   headline "Vorbereitung"
   step "Systempakete installieren" do_packages
   step "Docker einrichten" do_docker
-  step "SyncDeploy herunterladen" do_source
+  step "SyncDeploy herunterladen" do_download
+
+  headline "Einrichtung"
+  step "Docker-Images einrichten" do_load_images
+  step "Programmdateien ablegen" do_program
   step "Konfiguration und Zugangsdaten" do_config
   if ufw_active; then step "Firewall-Regeln ergänzen" do_firewall; fi
-
-  headline "Komponenten bauen (beim ersten Mal einige Minuten)"
-  step "Server und WebUI" do_build api
-  step "Netzwerkstart (iPXE)" do_build netboot
-  step "Image-Verteilung" do_build seeder
-  step "Boot-Umgebung" do_build bootenv
-  step "Windows-Agent" do_build agent-win
 
   headline "Inbetriebnahme"
   step "Dienste starten" do_start
   step "Funktion prüfen" do_verify
+  step "Aufräumen" do_tidy
   summary
 }
 
