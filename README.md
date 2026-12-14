@@ -7,11 +7,17 @@ Konfiguration und Zugangsdaten. Am Ende zeigt das Skript Adresse, Benutzer und P
 curl -fsSL https://raw.githubusercontent.com/CelduinX/syncdeploy-installer/main/install.sh | sudo bash
 ```
 
-Der Quellcode von SyncDeploy ist privat. Das Skript fragt deshalb nach einem GitHub-Token mit Leserecht
-(fine-grained Token, nur Repository `syncdeploy`, *Contents: Read-only*). Es wird nicht gespeichert.
+Die Docker-Images kommen fertig gebaut aus den [Releases](https://github.com/CelduinX/syncdeploy-installer/releases),
+auf dem Server wird nichts kompiliert.
 
 Derselbe Befehl aktualisiert eine bestehende Installation. Alle Optionen:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/CelduinX/syncdeploy-installer/main/install.sh | bash -s -- --help
 ```
+
+## Lizenzhinweise
+
+Die Images enthalten freie Software unter eigenen Lizenzen, darunter iPXE (GPLv2, angepasst), den Linux-Kernel und
+Pakete aus Alpine Linux und Debian. Die Quellen des angepassten iPXE liegen jedem Release als `ipxe-quellen.tar.gz`
+bei, die Quellen der unveränderten Pakete stellen Alpine Linux und Debian bereit. SyncDeploy selbst: alle Rechte vorbehalten.
