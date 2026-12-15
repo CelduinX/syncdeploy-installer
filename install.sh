@@ -15,7 +15,7 @@ export LC_ALL=C.UTF-8
 umask 022
 
 RELEASES="https://github.com/CelduinX/syncdeploy-installer/releases"
-COMPONENTS="api netboot seeder bootenv agent-win"
+COMPONENTS="api updatecache netboot seeder waker bootenv agent-win"
 RELEASE="${SD_VERSION:-}" # leer: neueste; nicht VERSION nennen, das setzt /etc/os-release
 DIR="/opt/syncdeploy"
 IMPORT_DIR="/srv/syncdeploy-import"
@@ -27,6 +27,7 @@ SOURCE="${SD_SOURCE:-}"
 ASSUME_YES=0
 MIN_DISK_GIB=20
 SEED_PORT=6881
+UPDATE_PORT=8090
 
 WORK=""
 DHCP_FROM="" DHCP_TO="" DHCP_ROUTER="${SD_DHCP_ROUTER:-}" DHCP_DNS="${SD_DHCP_DNS:-}" NETMASK=""
@@ -391,6 +392,7 @@ check_ports() {
     fi
   fi
   if port_busy tcp "$SEED_PORT"; then die "Port $SEED_PORT/tcp ist belegt, er wird für die Image-Verteilung gebraucht."; fi
+  if port_busy tcp "$UPDATE_PORT" alle; then die "Port $UPDATE_PORT/tcp ist belegt, er wird für die Verteilung der Windows Updates gebraucht."; fi
 }
 
 # ---------- Release ----------
@@ -566,6 +568,7 @@ SD_IMPORT_DIR=$IMPORT_DIR
 SD_SEED_UPLOAD_MBIT=0
 SD_SEED_PORT=$SEED_PORT
 SD_TORRENT_WEBSEED=false
+SD_UPDATE_CACHE_PORT=$UPDATE_PORT
 EOF
     mv "$DIR/.env.tmp" "$DIR/.env"
     echo ".env angelegt"
@@ -581,6 +584,7 @@ do_firewall() {
     ufw allow 4011/udp comment 'SyncDeploy proxyDHCP'
   fi
   ufw allow "$SEED_PORT/tcp" comment 'SyncDeploy Image-Verteilung'
+  ufw allow "$UPDATE_PORT/tcp" comment 'SyncDeploy Windows Updates'
 }
 
 compose() { docker compose --project-directory "$DIR" -f "$DIR/docker-compose.yml" "$@"; }
@@ -597,7 +601,7 @@ do_verify() {
   [ -n "$health" ] || { compose ps -a; compose logs --tail 40 api; return 1; }
   # Ein Dienst, der gleich wieder abstürzt, steht kurz auf "running": erst nach einer Pause prüfen
   sleep 5
-  for s in api netboot seeder; do
+  for s in api updatecache netboot seeder waker; do
     if ! compose ps --status running --services | grep -x "$s" >/dev/null; then
       echo "Dienst $s läuft nicht:"
       compose logs --tail 40 "$s"
