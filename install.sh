@@ -25,6 +25,9 @@ NETBOOT_MODE="${SD_NETBOOT_MODE:-}" # leer: Rückfrage, ohne Rückfrage proxy
 IFACE="${SD_INTERFACE:-}"
 SOURCE="${SD_SOURCE:-}"
 ASSUME_YES=0
+DHCP_PENDING=0 # DHCP-Server eingerichtet, aber noch nicht aktiv
+DHCP_CMD="/usr/local/sbin/syncdeploy-dhcp"
+NETPLAN_FILE="/etc/netplan/90-syncdeploy.yaml"
 MIN_DISK_GIB=20
 SEED_PORT=6881
 UPDATE_PORT=8090
@@ -46,7 +49,8 @@ Aufruf:  sudo bash install.sh [Optionen]
   --interface NAME   Netzwerkkarte im Boot-Netz (Standard: automatisch, bei mehreren mit Rückfrage)
   --port NUMMER      Port der WebUI (Standard: 80)
   --mode MODUS       proxy: PXE-Proxy neben dem vorhandenen DHCP-Server, dort ist nichts zu ändern (Standard)
-                     dhcp:  SyncDeploy ist selbst der DHCP-Server (nur, wenn es im Netz keinen anderen gibt)
+                     dhcp:  SyncDeploy ist selbst der DHCP-Server. Er wird eingerichtet, aber erst am Ende
+                            auf Nachfrage aktiviert; ein vorhandener DHCP-Server stört die Installation nicht
                      tftp:  DHCP-Optionen 66/67 setzt der vorhandene DHCP-Server
                      Bei einer bestehenden Installation stellt --mode den Modus um.
   --dhcp-range A-B   Adressbereich für --mode dhcp, z. B. 192.168.1.100-192.168.1.200
@@ -263,10 +267,11 @@ suggest_range() {
   return 0
 }
 
-# Sucht per DHCPDISCOVER nach anderen DHCP-Servern am Netz und gibt deren Adressen aus
+# Sucht per DHCPDISCOVER nach anderen DHCP-Servern am Netz und gibt deren Adressen aus.
+# Fehlercode, wenn die Suche selbst nicht möglich war (dann ist nichts über das Netz bekannt).
 find_dhcp_servers() {
-  command -v python3 >/dev/null || return 0
-  python3 - "$IFACE" "$IP" <<'EOF' 2>>"$LOG" || true
+  command -v python3 >/dev/null || return 1
+  python3 - "$IFACE" "$IP" <<'EOF' 2>>"$LOG"
 import os, socket, struct, sys, time
 iface, own = sys.argv[1:]
 mac = bytes.fromhex(open(f"/sys/class/net/{iface}/address").read().strip().replace(":", ""))
@@ -308,7 +313,7 @@ select_mode() {
     if ((interactive == 1)); then
       headline "Wer vergibt im Boot-Netz die IP-Adressen?"
       printf '     %s1%s  Der vorhandene DHCP-Server, SyncDeploy ergänzt nur den Netzwerkstart\n' "$ACC" "$R"
-      printf '     %s2%s  SyncDeploy, es gibt dort keinen anderen DHCP-Server\n' "$ACC" "$R"
+      printf '     %s2%s  SyncDeploy (wird erst am Ende der Installation aktiviert)\n' "$ACC" "$R"
       while :; do
         ask "Auswahl" 1
         case "$ANSWER" in 1) break ;; 2) NETBOOT_MODE=dhcp; break ;; esac
@@ -317,17 +322,13 @@ select_mode() {
   fi
   if [ "$NETBOOT_MODE" != dhcp ]; then return 0; fi
 
-  if ((DYNAMIC == 1)); then
-    die "Dieser Server bezieht seine Adresse $IP selbst per DHCP, im Netz gibt es also schon einen DHCP-Server." \
-      "Für den eigenen DHCP-Server braucht $IFACE eine feste Adresse (netplan)," \
-      "sonst ohne eigenen DHCP-Server installieren (--mode proxy)."
-  fi
+  # Ein anderer DHCP-Server stört hier nicht: Aktiviert wird erst am Ende (dhcp_activate)
   printf '\n     %sSuche nach anderen DHCP-Servern …%s' "$D" "$R"
-  other=$(find_dhcp_servers)
+  other=$(find_dhcp_servers) || other=""
   if [ "$FANCY" = 1 ]; then printf '\r\e[K'; else printf '\n'; fi
   if [ -n "$other" ]; then
-    die "Im Netz antwortet bereits ein DHCP-Server: $other" \
-      "Zwei DHCP-Server stören sich gegenseitig. Den anderen abschalten oder --mode proxy verwenden."
+    printf '     Im Netz antwortet ein DHCP-Server: %s\n' "$other"
+    printf '     Er kann während der Installation bleiben, der eigene wird erst am Ende aktiviert.\n'
   fi
 
   if [ -z "$DHCP_ROUTER" ]; then
@@ -393,6 +394,158 @@ check_ports() {
   fi
   if port_busy tcp "$SEED_PORT"; then die "Port $SEED_PORT/tcp ist belegt, er wird für die Image-Verteilung gebraucht."; fi
   if port_busy tcp "$UPDATE_PORT" alle; then die "Port $UPDATE_PORT/tcp ist belegt, er wird für die Verteilung der Windows Updates gebraucht."; fi
+}
+
+# ---------- DHCP aktivieren ----------
+# Die Funktionen dieses Abschnitts stehen auch im Befehl $DHCP_CMD (install_dhcp_command) und laufen dort ohne Internet.
+ask_yes() { # Frage, Vorgabe j|n
+  while :; do
+    ask "$1 (j/n)" "$2"
+    case "$ANSWER" in j | J | ja | Ja) return 0 ;; n | N | nein | Nein) return 1 ;; esac
+  done
+}
+
+# Karte, Adresse und Herkunft der Adresse einer bestehenden Installation
+dhcp_net() {
+  local want line cidr
+  IFACE=$(env_get SD_INTERFACE)
+  want=$(env_get SD_PUBLIC_URL)
+  want=${want#*://}
+  want=${want%%[:/]*}
+  line=$(ip -o -4 addr show dev "$IFACE" scope global 2>/dev/null | awk -v w="$want" '
+    !/ secondary / { if (first == "") first = $0; split($4, a, "/"); if (a[1] == w) { hit = $0 } }
+    END { print (hit != "" ? hit : first) }')
+  [ -n "$line" ] || return 1
+  cidr=$(awk '{print $4}' <<<"$line")
+  IP=${cidr%/*} BITS=${cidr#*/} DYNAMIC=0
+  if [[ "$line" == *" dynamic "* ]]; then DYNAMIC=1; fi
+  if [ "$IP" != "$want" ]; then warn "Die Adresse von $IFACE ist $IP, eingerichtet ist $want (SD_PUBLIC_URL in $DIR/.env)."; fi
+}
+
+# Trägt die bisher per DHCP bezogene Adresse fest ein (netplan). Sie bleibt gleich, eine SSH-Sitzung bleibt bestehen.
+fix_address() {
+  local id gw dns mac i
+  command -v netplan >/dev/null || return 1
+  mac=$(cat "/sys/class/net/$IFACE/address")
+  # Kennung, unter der netplan die Karte führt (z. B. enp3s0, oder ein freier Name mit match)
+  id=$(netplan get ethernets 2>>"$LOG" | python3 -c '
+import sys, yaml
+iface, mac = sys.argv[1:]
+for name, c in (yaml.safe_load(sys.stdin) or {}).items():
+    m = (c or {}).get("match") or {}
+    if str(m.get("macaddress", "")).lower() == mac or (c or {}).get("set-name") == iface or m.get("name") == iface or (name == iface and not m):
+        print(name)
+        break
+' "$IFACE" "$mac" 2>>"$LOG") || return 1
+  [ -n "$id" ] || return 1
+  gw=$(ip -4 route show default dev "$IFACE" | awk '{for (i = 1; i < NF; i++) if ($i == "via") {print $(i + 1); exit}}')
+  dns=$(awk '/^nameserver/ && $2 ~ /^[0-9.]+$/ && $2 !~ /^127\./ {print $2}' /run/systemd/resolve/resolv.conf /etc/resolv.conf 2>/dev/null | awk '!seen[$0]++' | head -n 3 | paste -sd, - || true)
+  (
+    umask 077
+    {
+      printf '# Feste Adresse für SyncDeploy (eigener DHCP-Server)\nnetwork:\n  version: 2\n  ethernets:\n'
+      printf '    %s:\n      dhcp4: false\n      addresses: [%s/%s]\n' "$id" "$IP" "$BITS"
+      if [ -n "$gw" ]; then printf '      routes: [{to: default, via: %s}]\n' "$gw"; fi
+      if [ -n "$dns" ]; then printf '      nameservers: {addresses: [%s]}\n' "$dns"; fi
+    } >"$NETPLAN_FILE"
+  )
+  if netplan generate >>"$LOG" 2>&1 && netplan apply >>"$LOG" 2>&1; then
+    for ((i = 0; i < 20; i++)); do
+      sleep 1
+      if ip -o -4 addr show dev "$IFACE" | grep -F " $IP/" | grep -v ' dynamic ' >/dev/null; then DYNAMIC=0; return 0; fi
+    done
+  fi
+  rm -f "$NETPLAN_FILE"
+  netplan apply >>"$LOG" 2>&1 || true
+  return 1
+}
+
+# 0: aktiviert, 1: nicht aktiviert
+dhcp_activate() {
+  local other
+  dhcp_net || { warn "Die Netzwerkkarte $(env_get SD_INTERFACE) hat keine IPv4-Adresse."; return 1; }
+  while :; do
+    printf '     %sSuche nach anderen DHCP-Servern …%s\n' "$D" "$R"
+    if ! other=$(find_dhcp_servers); then
+      warn "Die Suche nach anderen DHCP-Servern ist fehlgeschlagen, aktiviert wird nicht. Protokoll: $LOG"
+      return 1
+    fi
+    if [ -z "$other" ]; then break; fi
+    warn "Ein anderer DHCP-Server antwortet noch: $other"
+    ask "Bitte abschalten oder vom Netz trennen, dann Eingabetaste (n = später aktivieren)" ""
+    case "$ANSWER" in n | N | nein | Nein) return 1 ;; esac
+  done
+  if ((DYNAMIC == 1)); then
+    printf '     Der Server hat seine Adresse %s selbst per DHCP bekommen. Als DHCP-Server braucht er sie fest.\n' "$IP"
+    ask_yes "Adresse $IP jetzt fest einstellen?" j || return 1
+    if ! fix_address; then
+      warn "Die Adresse ließ sich nicht automatisch fest einstellen."
+      printf '     Bitte in /etc/netplan für %s eine feste Adresse eintragen und "sudo netplan apply" ausführen.\n' "$IFACE"
+      return 1
+    fi
+    line_ok "Feste Adresse eingestellt" "$IP"
+  fi
+  env_set SD_NETBOOT_MODE dhcp
+  env_set SD_DHCP_PENDING ""
+  if compose --progress plain up -d netboot >>"$LOG" 2>&1 && sleep 5 &&
+    compose ps --status running --services | grep -x netboot >/dev/null; then
+    line_ok "DHCP-Server aktiviert" "$(env_get SD_DHCP_FROM) bis $(env_get SD_DHCP_TO)"
+    return 0
+  fi
+  # Zurück in den Proxy-Modus, damit der Netzwerkstart weiter funktioniert
+  env_set SD_NETBOOT_MODE proxy
+  env_set SD_DHCP_PENDING 1
+  compose --progress plain up -d netboot >>"$LOG" 2>&1 || true
+  warn "Der DHCP-Server ließ sich nicht starten, Protokoll: $LOG"
+  return 1
+}
+
+dhcp_later_hint() {
+  printf '\n'
+  warn "DHCP ist eingerichtet, aber noch nicht aktiv."
+  printf '     Später aktivieren, ohne Internet, direkt auf dem Server:\n\n'
+  printf '         %ssudo %s%s\n\n' "$B" "$DHCP_CMD" "$R"
+  printf '     In der WebUI gibt es dafür keinen Schalter. Bis dahin läuft SyncDeploy als PXE-Proxy\n'
+  printf '     neben dem vorhandenen DHCP-Server.\n\n'
+}
+
+# Einstieg des Befehls syncdeploy-dhcp
+dhcp_command() {
+  [ "$(id -u)" = 0 ] || { echo "Bitte mit sudo ausführen: sudo $DHCP_CMD" >&2; exit 1; }
+  setup_ui
+  [ -f "$DIR/.env" ] || die "Unter $DIR ist kein SyncDeploy installiert."
+  if [ "$(env_get SD_NETBOOT_MODE)" = dhcp ]; then line_ok "Der DHCP-Server ist bereits aktiv."; return 0; fi
+  [ "$(env_get SD_DHCP_PENDING)" = 1 ] || die "Es ist kein DHCP-Server eingerichtet." "Dazu den Installer mit --mode dhcp ausführen."
+  ((HAVE_TTY == 1)) || die "Bitte in einem Terminal ausführen."
+  headline "DHCP-Server $(env_get SD_DHCP_FROM) bis $(env_get SD_DHCP_TO)"
+  if ask_yes "DHCP jetzt aktivieren?" n && dhcp_activate; then printf '\n'; return 0; fi
+  dhcp_later_hint
+}
+
+install_dhcp_command() {
+  {
+    printf '#!/usr/bin/env bash\n# Vom SyncDeploy-Installer erzeugt: aktiviert den eingerichteten DHCP-Server.\n'
+    printf 'set -euo pipefail\nexport LC_ALL=C.UTF-8\n'
+    declare -p DIR LOG DHCP_CMD NETPLAN_FILE
+    declare -f setup_ui repeat pad headline line_ok warn die env_set env_get compose ask ask_yes find_dhcp_servers \
+      dhcp_net fix_address dhcp_activate dhcp_later_hint dhcp_command
+    printf 'dhcp_command\n'
+  } >"$DHCP_CMD"
+  chmod 755 "$DHCP_CMD"
+}
+
+# Frage am Ende der Installation; ab hier wird kein Internet mehr gebraucht
+dhcp_finish() {
+  local other
+  if ((ASSUME_YES == 0 && HAVE_TTY == 1)); then
+    headline "Die Installation braucht kein Internet mehr."
+    printf '     Vor dem Aktivieren den anderen DHCP-Server abschalten oder vom Netz trennen.\n'
+    if ask_yes "DHCP jetzt aktivieren?" n && dhcp_activate; then printf '\n'; return 0; fi
+  elif dhcp_net && ((DYNAMIC == 0)) && other=$(find_dhcp_servers) && [ -z "$other" ] && dhcp_activate; then
+    # ohne Rückfragen nur, wenn nichts dagegen spricht
+    return 0
+  fi
+  dhcp_later_hint
 }
 
 # ---------- Release ----------
@@ -523,7 +676,8 @@ do_config() {
   if [ -f "$DIR/.env" ]; then
     chmod 600 "$DIR/.env"
     if ((RECONF == 1)); then
-      env_set SD_NETBOOT_MODE "$NETBOOT_MODE"
+      env_set SD_NETBOOT_MODE "$(env_mode)"
+      env_set SD_DHCP_PENDING "$( ((DHCP_PENDING == 1)) && echo 1 || true)"
       env_set SD_PROXY_SUBNET "$NET"
       env_set SD_INTERFACE "$IFACE"
       if [ "$NETBOOT_MODE" = dhcp ]; then
@@ -551,7 +705,9 @@ SD_HTTP_PORT=$HTTP_PORT
 SD_ADMIN_USER=admin
 SD_ADMIN_PASSWORD=$(new_password)
 
-SD_NETBOOT_MODE=$NETBOOT_MODE
+SD_NETBOOT_MODE=$(env_mode)
+# 1: DHCP-Server eingerichtet, aber noch nicht aktiv; aktivieren mit sudo $DHCP_CMD
+SD_DHCP_PENDING=$( ((DHCP_PENDING == 1)) && echo 1 || true)
 SD_PROXY_SUBNET=$NET
 SD_INTERFACE=$IFACE
 # nur im Modus dhcp wirksam
@@ -573,7 +729,10 @@ EOF
     mv "$DIR/.env.tmp" "$DIR/.env"
     echo ".env angelegt"
   fi
+  if [ "$NETBOOT_MODE" = dhcp ] || ((DHCP_PENDING == 1)); then install_dhcp_command; fi
 }
+# Solange der eigene DHCP-Server noch nicht aktiv ist, läuft netboot als PXE-Proxy
+env_mode() { if ((DHCP_PENDING == 1)); then echo proxy; else echo "$NETBOOT_MODE"; fi; }
 
 ufw_active() { command -v ufw >/dev/null && ufw status | grep '^Status: active' >/dev/null; }
 do_firewall() {
@@ -625,6 +784,10 @@ login_works() {
 
 # ---------- Abschluss ----------
 dhcp_text() {
+  if ((DHCP_PENDING == 1)); then
+    if [ -z "$DHCP_FROM" ]; then DHCP_FROM=$(env_get SD_DHCP_FROM) DHCP_TO=$(env_get SD_DHCP_TO); fi
+    if [ "$(env_get_safe SD_NETBOOT_MODE)" != dhcp ]; then echo "eigener Server, $DHCP_FROM bis $DHCP_TO, noch nicht aktiv"; return 0; fi
+  fi
   case "$NETBOOT_MODE" in
   proxy) echo "vorhandener Server, SyncDeploy als PXE-Proxy" ;;
   tftp) echo "vorhandener Server mit Optionen 66/67" ;;
@@ -634,6 +797,7 @@ dhcp_text() {
     ;;
   esac
 }
+env_get_safe() { [ -f "$DIR/.env" ] && env_get "$1" || true; }
 box_line() { # Beschriftung, Wert, Farbe des Werts
   printf '  %s│%s  %s%s%s%s%s%s%s│%s\n' "$ACC" "$R" "$D" "$(pad "$1" 14)" "$R" "${3:-}" "$(pad "$2" $((BOX - 16)))" "$R" "$ACC" "$R"
 }
@@ -713,11 +877,18 @@ main() {
     ask_saved=$ASSUME_YES ASSUME_YES=1
     select_network
     ASSUME_YES=$ask_saved
-    if ((RECONF == 1)); then select_mode; fi
+    if ((RECONF == 1)); then
+      select_mode
+      # ein schon aktiver DHCP-Server bleibt aktiv
+      if [ "$NETBOOT_MODE" = dhcp ] && [ "$(env_get SD_NETBOOT_MODE)" != dhcp ]; then DHCP_PENDING=1; fi
+    elif [ "$(env_get SD_DHCP_PENDING)" = 1 ]; then
+      NETBOOT_MODE=dhcp DHCP_PENDING=1
+    fi
     if [ "${url#http://"$IP"}" = "$url" ]; then NOTES+=("Die Server-Adresse $IP passt nicht zu SD_PUBLIC_URL=$url in $DIR/.env."); fi
   else
     select_network
     select_mode
+    if [ "$NETBOOT_MODE" = dhcp ]; then DHCP_PENDING=1; fi
     check_ports
   fi
 
@@ -745,6 +916,7 @@ main() {
   step "Funktion prüfen" do_verify
   step "Aufräumen" do_tidy
   summary
+  if ((DHCP_PENDING == 1)); then dhcp_finish; fi
 }
 
 main "$@"
