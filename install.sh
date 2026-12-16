@@ -15,7 +15,6 @@ export LC_ALL=C.UTF-8
 umask 022
 
 RELEASES="https://github.com/CelduinX/syncdeploy-installer/releases"
-COMPONENTS="api updatecache netboot seeder waker bootenv agent-win"
 RELEASE="${SD_VERSION:-}" # leer: neueste; nicht VERSION nennen, das setzt /etc/os-release
 DIR="/opt/syncdeploy"
 IMPORT_DIR="/srv/syncdeploy-import"
@@ -509,12 +508,49 @@ dhcp_later_hint() {
   printf '     neben dem vorhandenen DHCP-Server.\n\n'
 }
 
+# Läuft der eingeschaltete DHCP-Server wirklich? Die .env sagt nur, was eingerichtet ist.
+dhcp_status() {
+  local bad=0 from to
+  from=$(env_get SD_DHCP_FROM) to=$(env_get SD_DHCP_TO)
+  if ! dhcp_net; then
+    warn "Die Netzwerkkarte $(env_get SD_INTERFACE) hat keine IPv4-Adresse."
+    bad=1
+  elif [ "$(cat "/sys/class/net/$IFACE/carrier" 2>/dev/null)" != 1 ]; then
+    warn "Die Netzwerkkarte $IFACE hat keine Verbindung (Kabel, Switch oder Karte prüfen)."
+    bad=1
+  fi
+  if ! compose ps --status running --services 2>/dev/null | grep -x netboot >/dev/null; then
+    warn "Der Dienst netboot läuft nicht, er wird neu gestartet."
+    compose up -d netboot >/dev/null 2>&1 || true
+    sleep 5
+  fi
+  if ! compose exec -T netboot grep -F "dhcp-range=$from,$to," /etc/dnsmasq.d/syncdeploy.conf >/dev/null 2>&1; then
+    warn "Der Dienst netboot arbeitet nicht als DHCP-Server."
+    bad=1
+  elif ! ss -H -lun 2>/dev/null | awk '$4 ~ /:67$/ {f = 1} END {exit !f}'; then
+    warn "Auf Port 67/udp antwortet niemand."
+    bad=1
+  fi
+  if command -v ufw >/dev/null && ufw status | grep '^Status: active' >/dev/null && ! ufw status | grep '^67/udp .*ALLOW' >/dev/null; then
+    warn "Die Firewall gibt Port 67/udp nicht frei: sudo ufw allow 67/udp"
+    bad=1
+  fi
+  if ((bad == 0)); then
+    line_ok "Der DHCP-Server läuft" "$from bis $to, Server $IP"
+    return 0
+  fi
+  printf '\n  Letzte Meldungen von netboot:\n'
+  compose logs --no-log-prefix --tail 20 netboot 2>&1 | sed 's/^/    │ /' || true
+  printf '\n'
+  return 1
+}
+
 # Einstieg des Befehls syncdeploy-dhcp
 dhcp_command() {
   [ "$(id -u)" = 0 ] || { echo "Bitte mit sudo ausführen: sudo $DHCP_CMD" >&2; exit 1; }
   setup_ui
   [ -f "$DIR/.env" ] || die "Unter $DIR ist kein SyncDeploy installiert."
-  if [ "$(env_get SD_NETBOOT_MODE)" = dhcp ]; then line_ok "Der DHCP-Server ist bereits aktiv."; return 0; fi
+  if [ "$(env_get SD_NETBOOT_MODE)" = dhcp ]; then dhcp_status || exit 1; return 0; fi
   [ "$(env_get SD_DHCP_PENDING)" = 1 ] || die "Es ist kein DHCP-Server eingerichtet." "Dazu den Installer mit --mode dhcp ausführen."
   ((HAVE_TTY == 1)) || die "Bitte in einem Terminal ausführen."
   headline "DHCP-Server $(env_get SD_DHCP_FROM) bis $(env_get SD_DHCP_TO)"
@@ -528,7 +564,7 @@ install_dhcp_command() {
     printf 'set -euo pipefail\nexport LC_ALL=C.UTF-8\n'
     declare -p DIR LOG DHCP_CMD NETPLAN_FILE
     declare -f setup_ui repeat pad headline line_ok warn die env_set env_get compose ask ask_yes find_dhcp_servers \
-      dhcp_net fix_address dhcp_activate dhcp_later_hint dhcp_command
+      dhcp_net fix_address dhcp_activate dhcp_later_hint dhcp_status dhcp_command
     printf 'dhcp_command\n'
   } >"$DHCP_CMD"
   chmod 755 "$DHCP_CMD"
@@ -619,9 +655,15 @@ fetch() {
     (cd "$WORK" && sha256sum -c sum)
   fi
 }
+# Welche Images ein Release braucht, steht in seiner docker-compose.yml (ältere Releases haben weniger Dienste)
+release_components() {
+  tar -xzOf "$WORK/syncdeploy.tar.gz" ./docker-compose.yml | sed -n 's|^ *image: syncdeploy/\([a-z-]*\):.*|\1|p'
+}
 images_present() {
-  local c
-  for c in $COMPONENTS; do docker image inspect "syncdeploy/$c:$RELEASE" >/dev/null 2>&1 || return 1; done
+  local c list
+  list=$(release_components)
+  [ -n "$list" ] || return 1
+  for c in $list; do docker image inspect "syncdeploy/$c:$RELEASE" >/dev/null 2>&1 || return 1; done
 }
 do_download() {
   fetch SHA256SUMS
@@ -729,14 +771,41 @@ EOF
     mv "$DIR/.env.tmp" "$DIR/.env"
     echo ".env angelegt"
   fi
+  set_https_port
   if [ "$NETBOOT_MODE" = dhcp ] || ((DHCP_PENDING == 1)); then install_dhcp_command; fi
 }
 # Solange der eigene DHCP-Server noch nicht aktiv ist, läuft netboot als PXE-Proxy
 env_mode() { if ((DHCP_PENDING == 1)); then echo proxy; else echo "$NETBOOT_MODE"; fi; }
 
+# Port für den HTTPS-Eingang: der eingestellte bzw. 443, sonst ein freier Ausweichport. Läuft der Eingang schon,
+# bleibt sein Port, obwohl er "belegt" ist.
+set_https_port() {
+  local p want
+  grep '^  gateway:' "$DIR/docker-compose.yml" >/dev/null || return 0
+  want=$(env_get SD_HTTPS_PORT)
+  want=${want:-443}
+  if [ -z "$(docker ps -q --filter label=com.docker.compose.project=syncdeploy --filter label=com.docker.compose.service=gateway)" ]; then
+    for p in "$want" 8443 9443 10443; do
+      if [ "$p" != "$HTTP_PORT" ] && ! port_busy tcp "$p" alle; then break; fi
+    done
+    if [ "$p" != "$want" ]; then echo "Port $want/tcp ist belegt, HTTPS läuft auf Port $p"; fi
+    want=$p
+  fi
+  env_set SD_HTTPS_PORT "$want"
+}
+https_url() {
+  local url port
+  url=$(env_get SD_PUBLIC_URL)
+  url=${url#http://}
+  url=${url%%/*}
+  port=$(env_get SD_HTTPS_PORT)
+  if [ "${port:-443}" = 443 ]; then port=; else port=":$port"; fi
+  printf 'https://%s%s' "${url%%:*}" "$port"
+}
 ufw_active() { command -v ufw >/dev/null && ufw status | grep '^Status: active' >/dev/null; }
 do_firewall() {
   ufw allow "$HTTP_PORT/tcp" comment 'SyncDeploy WebUI'
+  if [ -n "$(env_get SD_HTTPS_PORT)" ]; then ufw allow "$(env_get SD_HTTPS_PORT)/tcp" comment 'SyncDeploy WebUI HTTPS'; fi
   ufw allow 69/udp comment 'SyncDeploy TFTP'
   if [ "$NETBOOT_MODE" != tftp ]; then
     ufw allow 67/udp comment 'SyncDeploy DHCP'
@@ -760,7 +829,9 @@ do_verify() {
   [ -n "$health" ] || { compose ps -a; compose logs --tail 40 api; return 1; }
   # Ein Dienst, der gleich wieder abstürzt, steht kurz auf "running": erst nach einer Pause prüfen
   sleep 5
-  for s in api updatecache netboot seeder waker; do
+  local services="api updatecache netboot seeder waker"
+  if compose config --services | grep -x gateway >/dev/null; then services+=" gateway"; fi
+  for s in $services; do
     if ! compose ps --status running --services | grep -x "$s" >/dev/null; then
       echo "Dienst $s läuft nicht:"
       compose logs --tail 40 "$s"
@@ -812,6 +883,7 @@ summary() {
   printf '\n  %s┌%s┐%s\n' "$ACC" "$(repeat ─ "$BOX")" "$R"
   box_line "" ""
   box_line "WebUI" "$url" "$B"
+  if grep '^  gateway:' "$DIR/docker-compose.yml" >/dev/null; then box_line "mit HTTPS" "$(https_url)" "$B"; fi
   box_line "Benutzer" "$user" "$B"
   box_line "Passwort" "$pw" "$B"
   box_line "" ""
